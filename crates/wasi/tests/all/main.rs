@@ -7,6 +7,9 @@ macro_rules! assert_test_exists {
 
 mod store;
 
+#[cfg(feature = "p2")]
+mod memory_backend;
+
 #[cfg(feature = "p1")]
 mod p1;
 #[cfg(feature = "p2")]
