@@ -1,9 +1,10 @@
 use crate::clocks::Datetime;
-use crate::filesystem::primitives::{FollowSymlinks, Metadata, OpenOptions};
+use crate::filesystem::primitives::Metadata;
 use crate::runtime::{AbortOnDropJoinHandle, spawn_blocking};
 use crate::{NamedId, WasiCtxNamedView};
+use std::any::{Any, TypeId};
 use std::collections::hash_map;
-use std::io;
+use std::fmt;
 use std::marker;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -12,9 +13,13 @@ use tracing::debug;
 use wasmtime::component::{HasData, Resource, ResourceTable};
 use wasmtime::error::Context as _;
 
+mod backend;
+mod os;
 pub(crate) mod primitives;
 
-pub(crate) use primitives::{Advice, DescriptorFlags};
+pub use backend::{DirBackend, FileBackend, Opened};
+pub use os::{OsDir, OsFile};
+pub use primitives::{Advice, DescriptorFlags};
 
 /// A helper struct which implements [`HasData`] for the `wasi:filesystem` APIs.
 ///
@@ -132,9 +137,8 @@ bitflags::bitflags! {
 bitflags::bitflags! {
     /// Flags determining the method of how paths are resolved.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    pub(crate) struct PathFlags: usize {
-        /// This directory can be read, for example its entries can be iterated
-        /// over and files can be opened.
+    pub struct PathFlags: usize {
+        /// A trailing symbolic link in the path is followed.
         const SYMLINK_FOLLOW = 0b1;
     }
 }
@@ -142,7 +146,7 @@ bitflags::bitflags! {
 bitflags::bitflags! {
     /// Open flags used by `open-at`.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    pub(crate) struct OpenFlags: usize {
+    pub struct OpenFlags: usize {
         /// Create file if it does not exist, similar to `O_CREAT` in POSIX.
         const CREATE = 0b1;
         /// Fail if not a directory, similar to `O_DIRECTORY` in POSIX.
@@ -158,11 +162,10 @@ bitflags::bitflags! {
 /// Not all of these error codes are returned by the functions provided by this
 /// API; some are used in higher-level library layers, and others are provided
 /// merely for alignment with POSIX.
-#[cfg_attr(
-    windows,
-    expect(dead_code, reason = "on Windows, some of these are not used")
-)]
-pub(crate) enum ErrorCode {
+///
+/// These are the codes that WASI 0.2 and 0.3 both have.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ErrorCode {
     /// Permission denied, similar to `EACCES` in POSIX.
     Access,
     /// Connection already in progress, similar to `EALREADY` in POSIX.
@@ -171,6 +174,10 @@ pub(crate) enum ErrorCode {
     BadDescriptor,
     /// Device or resource busy, similar to `EBUSY` in POSIX.
     Busy,
+    /// Resource deadlock would occur, similar to `EDEADLK` in POSIX.
+    Deadlock,
+    /// Storage quota exceeded, similar to `EDQUOT` in POSIX.
+    Quota,
     /// File exists, similar to `EEXIST` in POSIX.
     Exist,
     /// File too large, similar to `EFBIG` in POSIX.
@@ -191,10 +198,16 @@ pub(crate) enum ErrorCode {
     Loop,
     /// Too many links, similar to `EMLINK` in POSIX.
     TooManyLinks,
+    /// Message too large, similar to `EMSGSIZE` in POSIX.
+    MessageSize,
     /// Filename too long, similar to `ENAMETOOLONG` in POSIX.
     NameTooLong,
+    /// No such device, similar to `ENODEV` in POSIX.
+    NoDevice,
     /// No such file or directory, similar to `ENOENT` in POSIX.
     NoEntry,
+    /// No locks available, similar to `ENOLCK` in POSIX.
+    NoLock,
     /// Not enough space, similar to `ENOMEM` in POSIX.
     InsufficientMemory,
     /// No space left on device, similar to `ENOSPC` in POSIX.
@@ -203,22 +216,87 @@ pub(crate) enum ErrorCode {
     NotDirectory,
     /// Directory not empty, similar to `ENOTEMPTY` in POSIX.
     NotEmpty,
+    /// State not recoverable, similar to `ENOTRECOVERABLE` in POSIX.
+    NotRecoverable,
     /// Not supported, similar to `ENOTSUP` and `ENOSYS` in POSIX.
     Unsupported,
+    /// Inappropriate I/O control operation, similar to `ENOTTY` in POSIX.
+    NoTty,
+    /// No such device or address, similar to `ENXIO` in POSIX.
+    NoSuchDevice,
     /// Value too large to be stored in data type, similar to `EOVERFLOW` in POSIX.
     Overflow,
     /// Operation not permitted, similar to `EPERM` in POSIX.
     NotPermitted,
     /// Broken pipe, similar to `EPIPE` in POSIX.
     Pipe,
+    /// Read-only file system, similar to `EROFS` in POSIX.
+    ReadOnly,
     /// Invalid seek, similar to `ESPIPE` in POSIX.
     InvalidSeek,
+    /// Text file busy, similar to `ETXTBSY` in POSIX.
+    TextFileBusy,
+    /// Cross-device link, similar to `EXDEV` in POSIX.
+    CrossDevice,
 }
+
+impl ErrorCode {
+    /// The code's name in WASI's `error-code`.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Access => "access",
+            Self::Already => "already",
+            Self::BadDescriptor => "bad-descriptor",
+            Self::Busy => "busy",
+            Self::Deadlock => "deadlock",
+            Self::Quota => "quota",
+            Self::Exist => "exist",
+            Self::FileTooLarge => "file-too-large",
+            Self::IllegalByteSequence => "illegal-byte-sequence",
+            Self::InProgress => "in-progress",
+            Self::Interrupted => "interrupted",
+            Self::Invalid => "invalid",
+            Self::Io => "io",
+            Self::IsDirectory => "is-directory",
+            Self::Loop => "loop",
+            Self::TooManyLinks => "too-many-links",
+            Self::MessageSize => "message-size",
+            Self::NameTooLong => "name-too-long",
+            Self::NoDevice => "no-device",
+            Self::NoEntry => "no-entry",
+            Self::NoLock => "no-lock",
+            Self::InsufficientMemory => "insufficient-memory",
+            Self::InsufficientSpace => "insufficient-space",
+            Self::NotDirectory => "not-directory",
+            Self::NotEmpty => "not-empty",
+            Self::NotRecoverable => "not-recoverable",
+            Self::Unsupported => "unsupported",
+            Self::NoTty => "no-tty",
+            Self::NoSuchDevice => "no-such-device",
+            Self::Overflow => "overflow",
+            Self::NotPermitted => "not-permitted",
+            Self::Pipe => "pipe",
+            Self::ReadOnly => "read-only",
+            Self::InvalidSeek => "invalid-seek",
+            Self::TextFileBusy => "text-file-busy",
+            Self::CrossDevice => "cross-device",
+        }
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "filesystem error: {}", self.name())
+    }
+}
+
+impl std::error::Error for ErrorCode {}
 
 /// The type of a filesystem object referenced by a descriptor.
 ///
 /// Note: This was called `filetype` in earlier versions of WASI.
-pub(crate) enum DescriptorType {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DescriptorType {
     /// The type of the descriptor or file is unknown or is different from
     /// any of the other types specified.
     Unknown,
@@ -255,7 +333,8 @@ impl From<crate::filesystem::primitives::FileType> for DescriptorType {
 /// File attributes.
 ///
 /// Note: This was called `filestat` in earlier versions of WASI.
-pub(crate) struct DescriptorStat {
+#[derive(Clone, Debug)]
+pub struct DescriptorStat {
     /// File type.
     pub type_: DescriptorType,
     /// Number of hard links to the file.
@@ -300,6 +379,37 @@ impl DescriptorStat {
     }
 }
 
+/// An entry of a directory.
+#[derive(Clone, Debug)]
+pub struct DirectoryEntry {
+    /// The type of the file referred to by this directory entry.
+    pub type_: DescriptorType,
+    /// The name of the object.
+    pub name: String,
+}
+
+/// The identity of a file or a directory. It is the same for every
+/// descriptor of one object, and differs between the objects that one
+/// backend serves.
+///
+/// On the host's filesystem it is the device and inode numbers, or on
+/// Windows the volume serial number and file index.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Identity {
+    /// The device, or another namespace for `node`, such as a database.
+    pub device: u64,
+    /// The object within `device`, such as an inode number.
+    pub node: u64,
+}
+
+impl Identity {
+    /// The identity of a file on the host's filesystem, from its metadata.
+    fn from_metadata(meta: &Metadata) -> Self {
+        let (device, node) = meta.identity();
+        Self { device, node }
+    }
+}
+
 /// A 128-bit hash value, split into parts because wasm doesn't have a
 /// 128-bit integer type.
 pub(crate) struct MetadataHashValue {
@@ -312,14 +422,14 @@ pub(crate) struct MetadataHashValue {
 impl MetadataHashValue {
     /// Creates a hash value from a file's unique identity, e.g. a
     /// device/inode number pair.
-    fn from_metadata(meta: &Metadata) -> Self {
+    fn from_identity(identity: Identity) -> Self {
         // Without incurring any deps, std provides us with a 64 bit hash
         // function:
         use std::hash::{Hash as _, Hasher as _};
         // Note that this means that the metadata hash (which becomes a preview1 ino) may
         // change when a different rustc release is used to build this host implementation:
         let mut hasher = hash_map::DefaultHasher::new();
-        meta.identity().hash(&mut hasher);
+        (identity.device, identity.node).hash(&mut hasher);
         let lower = hasher.finish();
         // MetadataHashValue has a pair of 64-bit members for representing a
         // single 128-bit number. However, we only have 64 bits of entropy. To
@@ -333,11 +443,6 @@ impl MetadataHashValue {
         let upper = lower ^ 4614256656552045848u64;
         Self { lower, upper }
     }
-}
-
-/// Returns whether `a` and `b` refer to the same underlying file.
-fn is_same_file(a: &std::fs::File, b: &std::fs::File) -> io::Result<bool> {
-    Ok(Metadata::from_file(a)?.identity() == Metadata::from_file(b)?.identity())
 }
 
 #[cfg(unix)]
@@ -459,43 +564,35 @@ impl Descriptor {
         }
     }
 
+    /// The type of the descriptor's backend. Identities are compared within
+    /// a backend's type.
+    fn backend_type(&self) -> TypeId {
+        let backend: &dyn Any = match self {
+            Descriptor::File(f) => &*f.file,
+            Descriptor::Dir(d) => &*d.dir,
+        };
+        backend.type_id()
+    }
+
+    /// The identity of the file or directory the descriptor has open.
+    async fn identity(&self) -> Result<Identity, ErrorCode> {
+        match self {
+            Self::File(f) => f.run_blocking(|f| f.identity()).await,
+            Self::Dir(d) => d.run_blocking(|d| d.identity()).await,
+        }
+    }
+
     pub(crate) async fn sync_data(&self) -> Result<(), ErrorCode> {
         match self {
-            Self::File(f) => {
-                match f.run_blocking(|f| f.sync_data()).await {
-                    Ok(()) => Ok(()),
-                    // On windows, `sync_data` uses `FileFlushBuffers` which fails with
-                    // `ERROR_ACCESS_DENIED` if the file is not upen for writing. Ignore
-                    // this error, for POSIX compatibility.
-                    #[cfg(windows)]
-                    Err(err)
-                        if err.raw_os_error()
-                            == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as _) =>
-                    {
-                        Ok(())
-                    }
-                    Err(err) => Err(err.into()),
-                }
-            }
-            Self::Dir(d) => {
-                d.run_blocking(|d| {
-                    let d = crate::filesystem::primitives::open(
-                        d,
-                        std::path::Component::CurDir.as_ref(),
-                        OpenOptions::new().read(true),
-                    )?;
-                    d.sync_data()?;
-                    Ok(())
-                })
-                .await
-            }
+            Self::File(f) => f.run_blocking(|f| f.sync_data()).await,
+            Self::Dir(d) => d.run_blocking(|d| d.sync_data()).await,
         }
     }
 
     pub(crate) async fn get_flags(&self) -> Result<DescriptorFlags, ErrorCode> {
         match self {
             Self::File(f) => {
-                let mut flags = f.run_blocking(|f| primitives::status_flags(f)).await?;
+                let mut flags = f.run_blocking(|f| f.get_flags()).await?;
                 if f.open_mode.contains(OpenMode::READ) {
                     flags |= DescriptorFlags::READ;
                 }
@@ -505,7 +602,7 @@ impl Descriptor {
                 Ok(flags)
             }
             Self::Dir(d) => {
-                let mut flags = d.run_blocking(|d| primitives::status_flags(d)).await?;
+                let mut flags = d.run_blocking(|d| d.get_flags()).await?;
                 if d.open_mode.contains(OpenMode::READ) {
                     flags |= DescriptorFlags::READ;
                 }
@@ -519,10 +616,7 @@ impl Descriptor {
 
     pub(crate) async fn get_type(&self) -> Result<DescriptorType, ErrorCode> {
         match self {
-            Self::File(f) => {
-                let meta = f.run_blocking(|f| Metadata::from_file(f)).await?;
-                Ok(meta.file_type().into())
-            }
+            Self::File(f) => f.run_blocking(|f| f.get_type()).await,
             Self::Dir(_) => Ok(DescriptorType::Directory),
         }
     }
@@ -537,96 +631,53 @@ impl Descriptor {
                 if f.perms.write_not_permitted() {
                     return Err(ErrorCode::NotPermitted);
                 }
-                f.run_blocking(move |f| {
-                    crate::filesystem::primitives::set_times_on_fd(f, atim, mtim)
-                })
-                .await?;
-                Ok(())
+                f.run_blocking(move |f| f.set_times(atim, mtim)).await
             }
             Self::Dir(d) => {
                 if d.perms.write_not_permitted() {
                     return Err(ErrorCode::NotPermitted);
                 }
-                d.run_blocking(move |d| {
-                    crate::filesystem::primitives::set_times_on_fd(d, atim, mtim)
-                })
-                .await?;
-                Ok(())
+                d.run_blocking(move |d| d.set_times(atim, mtim)).await
             }
         }
     }
 
     pub(crate) async fn sync(&self) -> Result<(), ErrorCode> {
         match self {
-            Self::File(f) => {
-                match f.run_blocking(|f| f.sync_all()).await {
-                    Ok(()) => Ok(()),
-                    // On windows, `sync_data` uses `FileFlushBuffers` which fails with
-                    // `ERROR_ACCESS_DENIED` if the file is not upen for writing. Ignore
-                    // this error, for POSIX compatibility.
-                    #[cfg(windows)]
-                    Err(err)
-                        if err.raw_os_error()
-                            == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as _) =>
-                    {
-                        Ok(())
-                    }
-                    Err(err) => Err(err.into()),
-                }
-            }
-            Self::Dir(d) => {
-                d.run_blocking(|d| {
-                    let d = crate::filesystem::primitives::open(
-                        d,
-                        std::path::Component::CurDir.as_ref(),
-                        OpenOptions::new().read(true),
-                    )?;
-                    d.sync_all()?;
-                    Ok(())
-                })
-                .await
-            }
-        }
-    }
-
-    /// Returns the metadata of the file or directory this descriptor refers
-    /// to.
-    async fn metadata(&self) -> io::Result<Metadata> {
-        match self {
-            Self::File(f) => f.run_blocking(|f| Metadata::from_file(f)).await,
-            Self::Dir(d) => d.run_blocking(|d| Metadata::from_file(d)).await,
+            Self::File(f) => f.run_blocking(|f| f.sync()).await,
+            Self::Dir(d) => d.run_blocking(|d| d.sync()).await,
         }
     }
 
     pub(crate) async fn stat(&self) -> Result<DescriptorStat, ErrorCode> {
-        Ok(DescriptorStat::from_metadata(&self.metadata().await?))
+        match self {
+            Self::File(f) => f.run_blocking(|f| f.stat()).await,
+            Self::Dir(d) => d.run_blocking(|d| d.stat()).await,
+        }
     }
 
     pub(crate) async fn is_same_object(&self, other: &Self) -> wasmtime::Result<bool> {
         // No permissions check on metadata: if opened, allowed to stat it
-        let other = match other {
-            Self::File(f) => Arc::clone(&f.file),
-            Self::Dir(d) => Arc::clone(&d.dir),
-        };
-        Ok(match self {
-            Self::File(f) => f.run_blocking(move |f| is_same_file(f, &other)).await?,
-            Self::Dir(d) => d.run_blocking(move |d| is_same_file(d, &other)).await?,
-        })
+        if self.backend_type() != other.backend_type() {
+            return Ok(false);
+        }
+        Ok(self.identity().await? == other.identity().await?)
     }
 
     pub(crate) async fn metadata_hash(&self) -> Result<MetadataHashValue, ErrorCode> {
-        Ok(MetadataHashValue::from_metadata(&self.metadata().await?))
+        Ok(MetadataHashValue::from_identity(self.identity().await?))
     }
 }
 
 #[derive(Clone)]
 pub struct File {
-    /// The operating system File this struct is mediating access to.
+    /// The file this struct is mediating access to: a file on the host's
+    /// filesystem, an [`OsFile`], or one of another [`FileBackend`].
     ///
     /// Wrapped in an Arc because the same underlying file is used for
     /// implementing the stream types. A copy is also needed for
     /// `spawn_blocking`.
-    pub file: Arc<std::fs::File>,
+    pub file: Arc<dyn FileBackend>,
     /// Permissions to enforce on access to the file. These permissions are
     /// specified to the parent preopen by a user of the
     /// `crate::WasiCtxBuilder`, and are enforced prior to any enforced by the
@@ -642,14 +693,30 @@ pub struct File {
 }
 
 impl File {
+    /// A file on the host's filesystem, served by an [`OsFile`].
     pub fn new(
         file: std::fs::File,
         perms: FsPerms,
         open_mode: OpenMode,
         allow_blocking_current_thread: bool,
     ) -> Self {
+        Self::from_backend(
+            Arc::new(OsFile::new(file)),
+            perms,
+            open_mode,
+            allow_blocking_current_thread,
+        )
+    }
+
+    /// A file served by `file`.
+    pub fn from_backend(
+        file: Arc<dyn FileBackend>,
+        perms: FsPerms,
+        open_mode: OpenMode,
+        allow_blocking_current_thread: bool,
+    ) -> Self {
         Self {
-            file: Arc::new(file),
+            file,
             perms,
             open_mode,
             allow_blocking_current_thread,
@@ -672,7 +739,7 @@ impl File {
     /// - [Implement opt-in for enabling WASI to block the current thread](https://github.com/bytecodealliance/wasmtime/pull/8190)
     pub(crate) async fn run_blocking<F, R>(&self, body: F) -> R
     where
-        F: FnOnce(&std::fs::File) -> R + Send + 'static,
+        F: FnOnce(&dyn FileBackend) -> R + Send + 'static,
         R: Send + 'static,
     {
         match self.as_blocking_file() {
@@ -683,27 +750,27 @@ impl File {
 
     pub(crate) fn spawn_blocking<F, R>(&self, body: F) -> AbortOnDropJoinHandle<R>
     where
-        F: FnOnce(&std::fs::File) -> R + Send + 'static,
+        F: FnOnce(&dyn FileBackend) -> R + Send + 'static,
         R: Send + 'static,
     {
         let f = self.file.clone();
-        spawn_blocking(move || body(&f))
+        spawn_blocking(move || body(&*f))
     }
 
     /// Returns `Some` when the current thread is allowed to block in filesystem
     /// operations, and otherwise returns `None` to indicate that
     /// `spawn_blocking` must be used.
-    pub(crate) fn as_blocking_file(&self) -> Option<&std::fs::File> {
+    pub(crate) fn as_blocking_file(&self) -> Option<&dyn FileBackend> {
         if self.allow_blocking_current_thread {
-            Some(&self.file)
+            Some(&*self.file)
         } else {
             None
         }
     }
 
-    /// Returns reference to the underlying [`std::fs::File`]
+    /// Returns reference to the underlying [`FileBackend`]
     #[cfg(feature = "p3")]
-    pub(crate) fn as_file(&self) -> &Arc<std::fs::File> {
+    pub(crate) fn as_file(&self) -> &Arc<dyn FileBackend> {
         &self.file
     }
 
@@ -713,30 +780,29 @@ impl File {
         len: u64,
         advice: Advice,
     ) -> Result<(), ErrorCode> {
-        self.run_blocking(move |f| primitives::advise(f, offset, len, advice))
-            .await?;
-        Ok(())
+        self.run_blocking(move |f| f.advise(offset, len, advice))
+            .await
     }
 
     pub(crate) async fn set_size(&self, size: u64) -> Result<(), ErrorCode> {
         if self.perms.write_not_permitted() {
             return Err(ErrorCode::NotPermitted);
         }
-        self.run_blocking(move |f| f.set_len(size)).await?;
-        Ok(())
+        self.run_blocking(move |f| f.set_size(size)).await
     }
 }
 
 #[derive(Clone)]
 pub struct Dir {
-    /// The operating system file descriptor this struct is mediating access
-    /// to.
+    /// The directory this struct is mediating access to: a directory on the
+    /// host's filesystem, an [`OsDir`], or one of another [`DirBackend`].
     ///
-    /// This is a handle to a directory, and all paths accessed through this
-    /// struct are sandboxed to be within this directory via `cap-primitives`.
+    /// All paths accessed through this struct are resolved within this
+    /// directory by its backend. An [`OsDir`] sandboxes them via
+    /// `cap-primitives`.
     ///
     /// Wrapped in an Arc because a copy is needed for `run_blocking`.
-    pub dir: Arc<std::fs::File>,
+    pub dir: Arc<dyn DirBackend>,
     /// Permissions to enforce on access to the filesystem under this
     /// directory are specified by a user of the `crate::WasiCtxBuilder`, and
     /// are enforced prior to any enforced by the underlying operating system.
@@ -754,14 +820,30 @@ pub struct Dir {
 }
 
 impl Dir {
+    /// A directory on the host's filesystem, served by an [`OsDir`].
     pub fn new(
         dir: std::fs::File,
         perms: FsPerms,
         open_mode: OpenMode,
         allow_blocking_current_thread: bool,
     ) -> Self {
+        Self::from_backend(
+            Arc::new(OsDir::new(dir)),
+            perms,
+            open_mode,
+            allow_blocking_current_thread,
+        )
+    }
+
+    /// A directory served by `dir`.
+    pub fn from_backend(
+        dir: Arc<dyn DirBackend>,
+        perms: FsPerms,
+        open_mode: OpenMode,
+        allow_blocking_current_thread: bool,
+    ) -> Self {
         Dir {
-            dir: Arc::new(dir),
+            dir,
             perms,
             open_mode,
             allow_blocking_current_thread,
@@ -784,20 +866,20 @@ impl Dir {
     /// - [Implement opt-in for enabling WASI to block the current thread](https://github.com/bytecodealliance/wasmtime/pull/8190)
     pub(crate) async fn run_blocking<F, R>(&self, body: F) -> R
     where
-        F: FnOnce(&std::fs::File) -> R + Send + 'static,
+        F: FnOnce(&dyn DirBackend) -> R + Send + 'static,
         R: Send + 'static,
     {
         if self.allow_blocking_current_thread {
-            body(&self.dir)
+            body(&*self.dir)
         } else {
             let d = self.dir.clone();
-            spawn_blocking(move || body(&d)).await
+            spawn_blocking(move || body(&*d)).await
         }
     }
 
-    /// Returns reference to the underlying directory handle.
+    /// Returns reference to the underlying [`DirBackend`].
     #[cfg(feature = "p3")]
-    pub(crate) fn as_dir(&self) -> &Arc<std::fs::File> {
+    pub(crate) fn as_dir(&self) -> &Arc<dyn DirBackend> {
         &self.dir
     }
 
@@ -805,9 +887,8 @@ impl Dir {
         if self.perms.write_not_permitted() {
             return Err(ErrorCode::NotPermitted);
         }
-        self.run_blocking(move |d| crate::filesystem::primitives::create_dir(d, path.as_ref()))
-            .await?;
-        Ok(())
+        self.run_blocking(move |d| d.create_directory_at(&path))
+            .await
     }
 
     pub(crate) async fn stat_at(
@@ -815,15 +896,8 @@ impl Dir {
         path_flags: PathFlags,
         path: String,
     ) -> Result<DescriptorStat, ErrorCode> {
-        let follow = if path_flags.contains(PathFlags::SYMLINK_FOLLOW) {
-            FollowSymlinks::Yes
-        } else {
-            FollowSymlinks::No
-        };
-        let meta = self
-            .run_blocking(move |d| primitives::stat(d, path.as_ref(), follow))
-            .await?;
-        Ok(DescriptorStat::from_metadata(&meta))
+        self.run_blocking(move |d| d.stat_at(path_flags, &path))
+            .await
     }
 
     pub(crate) async fn set_times_at(
@@ -836,18 +910,8 @@ impl Dir {
         if self.perms.write_not_permitted() {
             return Err(ErrorCode::NotPermitted);
         }
-        if path_flags.contains(PathFlags::SYMLINK_FOLLOW) {
-            self.run_blocking(move |d| {
-                crate::filesystem::primitives::set_times(d, path.as_ref(), atim, mtim)
-            })
-            .await?;
-        } else {
-            self.run_blocking(move |d| {
-                crate::filesystem::primitives::set_times_nofollow(d, path.as_ref(), atim, mtim)
-            })
-            .await?;
-        }
-        Ok(())
+        self.run_blocking(move |d| d.set_times_at(path_flags, &path, atim, mtim))
+            .await
     }
 
     pub(crate) async fn link_at(
@@ -869,17 +933,9 @@ impl Dir {
         if self.perms != new_dir.perms {
             return Err(ErrorCode::NotPermitted);
         }
-        let new_dir_handle = Arc::clone(&new_dir.dir);
-        self.run_blocking(move |d| {
-            crate::filesystem::primitives::hard_link(
-                d,
-                old_path.as_ref(),
-                &new_dir_handle,
-                new_path.as_ref(),
-            )
-        })
-        .await?;
-        Ok(())
+        let new_dir = Arc::clone(&new_dir.dir);
+        self.run_blocking(move |d| d.link_at(&old_path, &*new_dir, &new_path))
+            .await
     }
 
     pub(crate) async fn open_at(
@@ -892,45 +948,26 @@ impl Dir {
     ) -> Result<Descriptor, ErrorCode> {
         // Track whether we are creating file, for permission check:
         let mut create = false;
-        // Track open mode, for permission check and recording in created descriptor:
+        // Track open mode, for permission check, for the backend, and for
+        // recording in created descriptor:
         let mut open_mode = OpenMode::empty();
-        // Construct the OpenOptions to give the OS:
-        let mut opts = OpenOptions::new();
-        opts.maybe_dir(true);
 
         if oflags.contains(OpenFlags::CREATE) {
-            if oflags.contains(OpenFlags::EXCLUSIVE) {
-                opts.create_new(true);
-            } else {
-                opts.create(true);
-            }
             create = true;
-            opts.write(true);
             open_mode |= OpenMode::WRITE;
         }
-
         if oflags.contains(OpenFlags::TRUNCATE) {
-            opts.truncate(true).write(true);
             open_mode |= OpenMode::WRITE;
         }
         if flags.contains(DescriptorFlags::READ) {
-            opts.read(true);
             open_mode |= OpenMode::READ;
         }
         if flags.contains(DescriptorFlags::WRITE) {
-            opts.write(true);
             open_mode |= OpenMode::WRITE;
         } else {
             // If not opened write, open read. This way the OS lets us open
             // the file, but we can use perms to reject use of the file later.
-            opts.read(true);
             open_mode |= OpenMode::READ;
-        }
-
-        if path_flags.contains(PathFlags::SYMLINK_FOLLOW) {
-            opts.follow(FollowSymlinks::Yes);
-        } else {
-            opts.follow(FollowSymlinks::No);
         }
 
         // These flags are not yet supported in cap-primitives:
@@ -950,79 +987,51 @@ impl Dir {
             }
         }
 
-        // Now enforce this WasiCtx's permissions before letting the OS have
-        // its shot:
+        // Now enforce this WasiCtx's permissions before letting the backend
+        // have its shot:
         if self.perms.write_not_permitted() {
             if create || open_mode.contains(OpenMode::WRITE) {
                 return Err(ErrorCode::NotPermitted);
             }
         }
 
-        // Represents each possible outcome from the spawn_blocking operation.
-        // This makes sure we don't have to give spawn_blocking any way to
-        // manipulate the table.
-        enum OpenResult {
-            Dir(std::fs::File),
-            File(std::fs::File),
-            NotDir,
-        }
-
         let opened = self
-            .run_blocking::<_, std::io::Result<OpenResult>>(move |d| {
-                let opened = crate::filesystem::primitives::open(d, path.as_ref(), &opts)?;
-                if Metadata::from_file(&opened)?.is_dir() {
-                    Ok(OpenResult::Dir(opened))
-                } else if oflags.contains(OpenFlags::DIRECTORY) {
-                    Ok(OpenResult::NotDir)
-                } else {
-                    Ok(OpenResult::File(opened))
-                }
-            })
+            .run_blocking(move |d| d.open_at(path_flags, &path, oflags, open_mode))
             .await?;
 
         match opened {
-            // Paper over a divergence between Windows and POSIX, where
-            // POSIX returns EISDIR if you open a directory with the
-            // WRITE flag: https://pubs.opengroup.org/onlinepubs/9699919799/functions/open.html#:~:text=EISDIR
-            #[cfg(windows)]
-            OpenResult::Dir(_) if flags.contains(DescriptorFlags::WRITE) => {
-                Err(ErrorCode::IsDirectory)
-            }
+            // POSIX returns EISDIR if you open a directory with the WRITE
+            // flag: https://pubs.opengroup.org/onlinepubs/9699919799/functions/open.html#:~:text=EISDIR
+            // Windows does not, nor need another backend, so this papers
+            // over the divergence for each of them.
+            Opened::Dir(_) if flags.contains(DescriptorFlags::WRITE) => Err(ErrorCode::IsDirectory),
 
-            OpenResult::Dir(dir) => Ok(Descriptor::Dir(Dir::new(
+            Opened::Dir(dir) => Ok(Descriptor::Dir(Dir::from_backend(
                 dir,
                 self.perms,
                 open_mode,
                 allow_blocking_current_thread,
             ))),
 
-            OpenResult::File(file) => Ok(Descriptor::File(File::new(
+            Opened::File(file) => Ok(Descriptor::File(File::from_backend(
                 file,
                 self.perms,
                 open_mode,
                 allow_blocking_current_thread,
             ))),
-
-            OpenResult::NotDir => Err(ErrorCode::NotDirectory),
         }
     }
 
     pub(crate) async fn readlink_at(&self, path: String) -> Result<String, ErrorCode> {
-        let link = self
-            .run_blocking(move |d| crate::filesystem::primitives::read_link(d, path.as_ref()))
-            .await?;
-        link.into_os_string()
-            .into_string()
-            .or(Err(ErrorCode::IllegalByteSequence))
+        self.run_blocking(move |d| d.readlink_at(&path)).await
     }
 
     pub(crate) async fn remove_directory_at(&self, path: String) -> Result<(), ErrorCode> {
         if self.perms.write_not_permitted() {
             return Err(ErrorCode::NotPermitted);
         }
-        self.run_blocking(move |d| crate::filesystem::primitives::remove_dir(d, path.as_ref()))
-            .await?;
-        Ok(())
+        self.run_blocking(move |d| d.remove_directory_at(&path))
+            .await
     }
 
     pub(crate) async fn rename_at(
@@ -1040,17 +1049,9 @@ impl Dir {
         if self.perms != new_dir.perms {
             return Err(ErrorCode::NotPermitted);
         }
-        let new_dir_handle = Arc::clone(&new_dir.dir);
-        self.run_blocking(move |d| {
-            crate::filesystem::primitives::rename(
-                d,
-                old_path.as_ref(),
-                &new_dir_handle,
-                new_path.as_ref(),
-            )
-        })
-        .await?;
-        Ok(())
+        let new_dir = Arc::clone(&new_dir.dir);
+        self.run_blocking(move |d| d.rename_at(&old_path, &*new_dir, &new_path))
+            .await
     }
 
     pub(crate) async fn symlink_at(
@@ -1061,18 +1062,15 @@ impl Dir {
         if self.perms.write_not_permitted() {
             return Err(ErrorCode::NotPermitted);
         }
-        self.run_blocking(move |d| primitives::symlink(src_path.as_ref(), d, dest_path.as_ref()))
-            .await?;
-        Ok(())
+        self.run_blocking(move |d| d.symlink_at(&src_path, &dest_path))
+            .await
     }
 
     pub(crate) async fn unlink_file_at(&self, path: String) -> Result<(), ErrorCode> {
         if self.perms.write_not_permitted() {
             return Err(ErrorCode::NotPermitted);
         }
-        self.run_blocking(move |d| primitives::remove_file_or_symlink(d, path.as_ref()))
-            .await?;
-        Ok(())
+        self.run_blocking(move |d| d.unlink_file_at(&path)).await
     }
 
     pub(crate) async fn metadata_hash_at(
@@ -1081,15 +1079,18 @@ impl Dir {
         path: String,
     ) -> Result<MetadataHashValue, ErrorCode> {
         // No permissions check on metadata: if dir opened, allowed to stat it
-        let follow = if path_flags.contains(PathFlags::SYMLINK_FOLLOW) {
-            FollowSymlinks::Yes
-        } else {
-            FollowSymlinks::No
-        };
-        let meta = self
-            .run_blocking(move |d| primitives::stat(d, path.as_ref(), follow))
+        let identity = self
+            .run_blocking(move |d| d.identity_at(path_flags, &path))
             .await?;
-        Ok(MetadataHashValue::from_metadata(&meta))
+        Ok(MetadataHashValue::from_identity(identity))
+    }
+
+    pub(crate) async fn read_dir(
+        &self,
+    ) -> Result<Vec<Result<DirectoryEntry, ErrorCode>>, ErrorCode> {
+        // Reading an entry may block, as listing the directory does, so the
+        // whole listing is read within this `run_blocking` call.
+        self.run_blocking(|d| Ok(d.read_dir()?.collect())).await
     }
 }
 

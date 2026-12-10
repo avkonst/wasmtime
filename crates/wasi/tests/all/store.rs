@@ -35,11 +35,32 @@ impl<T> Ctx<T> {
         setup: impl FnOnce(&std::path::Path) -> Result<()>,
         configure: impl FnOnce(&mut WasiCtxBuilder) -> T,
     ) -> Result<(Store<Ctx<T>>, TempDir)> {
+        let workspace = prepare_workspace(name)?;
+        setup(workspace.path())?;
+        println!("preopen: {workspace:?}");
+        let store = Self::new_with_preopen(
+            engine,
+            name,
+            |builder| {
+                builder.preopened_dir(workspace.path(), ".", FsPerms::ReadWrite)?;
+                Ok(())
+            },
+            configure,
+        )?;
+        Ok((store, workspace))
+    }
+
+    /// Like [`Self::new`], but `preopen` configures the preopened directory
+    /// `.`, rather than a scratch directory on disk.
+    pub fn new_with_preopen(
+        engine: &Engine,
+        name: &str,
+        preopen: impl FnOnce(&mut WasiCtxBuilder) -> Result<()>,
+        configure: impl FnOnce(&mut WasiCtxBuilder) -> T,
+    ) -> Result<Store<Ctx<T>>> {
         const MAX_OUTPUT_SIZE: usize = 10 << 20;
         let stdout = MemoryOutputPipe::new(MAX_OUTPUT_SIZE);
         let stderr = MemoryOutputPipe::new(MAX_OUTPUT_SIZE);
-        let workspace = prepare_workspace(name)?;
-        setup(workspace.path())?;
 
         // Create our wasi context.
         let mut builder = WasiCtxBuilder::new();
@@ -51,8 +72,7 @@ impl<T> Ctx<T> {
             .allow_tcp(true)
             .allow_udp(true)
             .allow_ip_name_lookup(true);
-        println!("preopen: {workspace:?}");
-        builder.preopened_dir(workspace.path(), ".", FsPerms::ReadWrite)?;
+        preopen(&mut builder)?;
         for (var, val) in test_programs_artifacts::wasi_tests_environment() {
             builder.env(var, val);
         }
@@ -68,7 +88,7 @@ impl<T> Ctx<T> {
             stdout,
         };
 
-        Ok((Store::new(engine, ctx), workspace))
+        Ok(Store::new(engine, ctx))
     }
 }
 

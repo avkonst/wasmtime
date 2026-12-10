@@ -52,12 +52,24 @@ pub(crate) use sys::{FileType, Metadata};
 /// Access-pattern advice for a region of a file, as passed to
 /// `posix_fadvise` on platforms that support it.
 #[derive(Copy, Clone, Debug)]
-pub(crate) enum Advice {
+pub enum Advice {
+    /// The application has no advice to give on its behavior with respect
+    /// to the specified data.
     Normal,
+    /// The application expects to access the specified data sequentially
+    /// from lower offsets to higher offsets.
     Sequential,
+    /// The application expects to access the specified data in a random
+    /// order.
     Random,
+    /// The application expects to access the specified data in the near
+    /// future.
     WillNeed,
+    /// The application expects that it will not access the specified data
+    /// in the near future.
     DontNeed,
+    /// The application expects to access the specified data once and then
+    /// not reuse it thereafter.
     NoReuse,
 }
 
@@ -66,7 +78,7 @@ bitflags::bitflags! {
     ///
     /// Note: This was called `fdflags` in earlier versions of WASI.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    pub(crate) struct DescriptorFlags: usize {
+    pub struct DescriptorFlags: usize {
         /// Read mode: Data can be read.
         const READ = 0b1;
         /// Write mode: Data can be written to.
