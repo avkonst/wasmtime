@@ -1,4 +1,3 @@
-use crate::filesystem::primitives;
 use crate::filesystem::{Descriptor, WasiFilesystemCtxView};
 use crate::p2::bindings::clocks::wall_clock;
 use crate::p2::bindings::filesystem::preopens;
@@ -30,8 +29,11 @@ impl types::Host for WasiFilesystemCtxView<'_> {
     ) -> wasmtime::Result<Option<ErrorCode>> {
         let err = self.table.get(&err)?;
 
-        // Currently `err` always comes from the stream implementation which
-        // uses standard reads/writes so only check for `std::io::Error` here.
+        // Currently `err` always comes from the stream implementation, which
+        // fails with the error code of a file's backend.
+        if let Some(err) = err.downcast_ref::<crate::filesystem::ErrorCode>() {
+            return Ok(Some((*err).into()));
+        }
         if let Some(err) = err.downcast_ref::<std::io::Error>() {
             return Ok(Some(ErrorCode::from(err)));
         }
@@ -112,7 +114,7 @@ impl HostDescriptor for WasiFilesystemCtxView<'_> {
         let (mut buffer, r) = f
             .run_blocking(move |f| {
                 let mut buffer = vec![0; len.try_into().unwrap_or(usize::MAX).min(max)];
-                let r = primitives::read_at_cursor_unspecified(f, &mut buffer, offset);
+                let r = f.read_at(&mut buffer, offset);
                 (buffer, r)
             })
             .await;
@@ -138,9 +140,7 @@ impl HostDescriptor for WasiFilesystemCtxView<'_> {
             return Err(ErrorCode::NotPermitted.into());
         }
 
-        let bytes_written = f
-            .run_blocking(move |f| primitives::write_at_cursor_unspecified(f, &buf, offset))
-            .await?;
+        let bytes_written = f.run_blocking(move |f| f.write_at(&buf, offset)).await?;
 
         Ok(types::Filesize::try_from(bytes_written).expect("usize fits in Filesize"))
     }
@@ -150,57 +150,11 @@ impl HostDescriptor for WasiFilesystemCtxView<'_> {
         fd: Resource<types::Descriptor>,
     ) -> FsResult<Resource<types::DirectoryEntryStream>> {
         let d = self.table.get(&fd)?.dir()?;
-
-        enum ReaddirError {
-            Io(std::io::Error),
-            IllegalSequence,
-        }
-        impl From<std::io::Error> for ReaddirError {
-            fn from(e: std::io::Error) -> ReaddirError {
-                ReaddirError::Io(e)
-            }
-        }
-
         let entries = d
-            .run_blocking(|d| {
-                // Both `entries` and `metadata` perform syscalls, which is why they are done
-                // within this `block` call, rather than delay calculating the metadata
-                // for entries when they're demanded later in the iterator chain.
-                Ok::<_, std::io::Error>(
-                    crate::filesystem::primitives::read_dir(d)?
-                        .map(|entry| {
-                            let (filename, ty) = entry?;
-                            let type_ = descriptortype_from(ty);
-                            let name = filename
-                                .into_string()
-                                .map_err(|_| ReaddirError::IllegalSequence)?;
-                            Ok(types::DirectoryEntry { type_, name })
-                        })
-                        .collect::<Vec<Result<types::DirectoryEntry, ReaddirError>>>(),
-                )
-            })
+            .read_dir()
             .await?
-            .into_iter();
-
-        // On windows, filter out files like `C:\DumpStack.log.tmp` which we
-        // can't get full metadata for.
-        #[cfg(windows)]
-        let entries = entries.filter(|entry| {
-            use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
-            if let Err(ReaddirError::Io(err)) = entry {
-                if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
-                    || err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
-                {
-                    return false;
-                }
-            }
-            true
-        });
-        let entries = entries.map(|r| match r {
-            Ok(r) => Ok(r),
-            Err(ReaddirError::Io(e)) => Err(e.into()),
-            Err(ReaddirError::IllegalSequence) => Err(ErrorCode::IllegalByteSequence.into()),
-        });
+            .into_iter()
+            .map(|entry| -> FsResult<types::DirectoryEntry> { Ok(entry?.into()) });
         Ok(self.table.push(ReaddirIterator::new(entries))?)
     }
 
@@ -705,10 +659,6 @@ impl From<std::num::TryFromIntError> for ErrorCode {
     fn from(_err: std::num::TryFromIntError) -> ErrorCode {
         ErrorCode::Overflow
     }
-}
-
-fn descriptortype_from(ft: crate::filesystem::primitives::FileType) -> types::DescriptorType {
-    crate::filesystem::DescriptorType::from(ft).into()
 }
 
 fn systemtime_from(t: wall_clock::Datetime) -> Result<std::time::SystemTime, ErrorCode> {

@@ -63,8 +63,8 @@
 
 use crate::cli::WasiCliView as _;
 use crate::clocks::WasiClocksView as _;
+use crate::filesystem::FileBackend;
 use crate::filesystem::WasiFilesystemView as _;
-use crate::filesystem::primitives;
 use crate::p2::bindings::{
     cli::{
         stderr::Host as _, stdin::Host as _, stdout::Host as _, terminal_input, terminal_output,
@@ -660,17 +660,13 @@ impl WasiP1Ctx {
                 drop(t);
                 let f = self.table.get(&fd)?.file()?;
 
-                let do_write = move |f: &std::fs::File, buf: &[u8]| match (append, write) {
+                let do_write = move |f: &dyn FileBackend, buf: &[u8]| match (append, write) {
                     // Note that this is implementing Linux semantics of
                     // `pwrite` where the offset is ignored if the file was
                     // opened in append mode.
-                    (true, _) => primitives::append_cursor_unspecified(f, &buf),
-                    (false, FdWrite::At(pos)) => {
-                        primitives::write_at_cursor_unspecified(f, &buf, pos)
-                    }
-                    (false, FdWrite::AtCur) => {
-                        primitives::write_at_cursor_unspecified(f, &buf, pos)
-                    }
+                    (true, _) => f.append(&buf),
+                    (false, FdWrite::At(pos)) => f.write_at(&buf, pos),
+                    (false, FdWrite::AtCur) => f.write_at(&buf, pos),
                 };
 
                 let nwritten = match f.as_blocking_file() {
@@ -916,13 +912,18 @@ impl From<StreamError> for types::Error {
     fn from(err: StreamError) -> Self {
         match err {
             StreamError::Closed => types::Errno::Io.into(),
-            StreamError::LastOperationFailed(e) => match e.downcast::<std::io::Error>() {
-                Ok(err) => filesystem::ErrorCode::from(err).into(),
-                Err(e) => {
-                    tracing::debug!("dropping error {e:?}");
-                    types::Errno::Io.into()
+            StreamError::LastOperationFailed(e) => {
+                match e.downcast::<crate::filesystem::ErrorCode>() {
+                    Ok(code) => types::Errno::from(code).into(),
+                    Err(e) => match e.downcast::<std::io::Error>() {
+                        Ok(err) => filesystem::ErrorCode::from(err).into(),
+                        Err(e) => {
+                            tracing::debug!("dropping error {e:?}");
+                            types::Errno::Io.into()
+                        }
+                    },
                 }
-            },
+            }
             StreamError::Trap(e) => types::Error::trap(e),
         }
     }
@@ -1048,6 +1049,8 @@ impl From<crate::filesystem::ErrorCode> for types::Errno {
             crate::filesystem::ErrorCode::Already => types::Errno::Already,
             crate::filesystem::ErrorCode::BadDescriptor => types::Errno::Badf,
             crate::filesystem::ErrorCode::Busy => types::Errno::Busy,
+            crate::filesystem::ErrorCode::Deadlock => types::Errno::Deadlk,
+            crate::filesystem::ErrorCode::Quota => types::Errno::Dquot,
             crate::filesystem::ErrorCode::Exist => types::Errno::Exist,
             crate::filesystem::ErrorCode::FileTooLarge => types::Errno::Fbig,
             crate::filesystem::ErrorCode::IllegalByteSequence => types::Errno::Ilseq,
@@ -1058,17 +1061,26 @@ impl From<crate::filesystem::ErrorCode> for types::Errno {
             crate::filesystem::ErrorCode::IsDirectory => types::Errno::Isdir,
             crate::filesystem::ErrorCode::Loop => types::Errno::Loop,
             crate::filesystem::ErrorCode::TooManyLinks => types::Errno::Mlink,
+            crate::filesystem::ErrorCode::MessageSize => types::Errno::Msgsize,
             crate::filesystem::ErrorCode::NameTooLong => types::Errno::Nametoolong,
+            crate::filesystem::ErrorCode::NoDevice => types::Errno::Nodev,
             crate::filesystem::ErrorCode::NoEntry => types::Errno::Noent,
+            crate::filesystem::ErrorCode::NoLock => types::Errno::Nolck,
             crate::filesystem::ErrorCode::InsufficientMemory => types::Errno::Nomem,
             crate::filesystem::ErrorCode::InsufficientSpace => types::Errno::Nospc,
             crate::filesystem::ErrorCode::Unsupported => types::Errno::Notsup,
             crate::filesystem::ErrorCode::NotDirectory => types::Errno::Notdir,
             crate::filesystem::ErrorCode::NotEmpty => types::Errno::Notempty,
+            crate::filesystem::ErrorCode::NotRecoverable => types::Errno::Notrecoverable,
+            crate::filesystem::ErrorCode::NoTty => types::Errno::Notty,
+            crate::filesystem::ErrorCode::NoSuchDevice => types::Errno::Nxio,
             crate::filesystem::ErrorCode::Overflow => types::Errno::Overflow,
             crate::filesystem::ErrorCode::NotPermitted => types::Errno::Perm,
             crate::filesystem::ErrorCode::Pipe => types::Errno::Pipe,
+            crate::filesystem::ErrorCode::ReadOnly => types::Errno::Rofs,
             crate::filesystem::ErrorCode::InvalidSeek => types::Errno::Spipe,
+            crate::filesystem::ErrorCode::TextFileBusy => types::Errno::Txtbsy,
+            crate::filesystem::ErrorCode::CrossDevice => types::Errno::Xdev,
         }
     }
 }
@@ -1701,10 +1713,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
                     // Try to read directly into wasm memory where possible
                     // when the current thread can block and additionally wasm
                     // memory isn't shared.
-                    (Some(file), Some(mut buf)) => {
-                        primitives::read_at_cursor_unspecified(file, &mut buf, pos)
-                            .map_err(|e| StreamError::LastOperationFailed(e.into()))?
-                    }
+                    (Some(file), Some(mut buf)) => file
+                        .read_at(&mut buf, pos)
+                        .map_err(|e| StreamError::LastOperationFailed(e.into()))?,
                     // ... otherwise fall back to performing the read on a
                     // blocking thread and which copies the data back into wasm
                     // memory.
@@ -1713,9 +1724,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
                         let mut buf = vec![0; iov.len() as usize];
                         let buf = file
                             .run_blocking(move |file| -> Result<_, types::Error> {
-                                let bytes_read =
-                                    primitives::read_at_cursor_unspecified(file, &mut buf, pos)
-                                        .map_err(|e| StreamError::LastOperationFailed(e.into()))?;
+                                let bytes_read = file
+                                    .read_at(&mut buf, pos)
+                                    .map_err(|e| StreamError::LastOperationFailed(e.into()))?;
                                 buf.truncate(bytes_read);
                                 Ok(buf)
                             })

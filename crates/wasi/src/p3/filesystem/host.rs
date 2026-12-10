@@ -1,5 +1,6 @@
-use crate::filesystem::primitives;
-use crate::filesystem::{Descriptor, Dir, File, WasiFilesystem, WasiFilesystemCtxView};
+use crate::filesystem::{
+    Descriptor, Dir, DirBackend, File, FileBackend, WasiFilesystem, WasiFilesystemCtxView,
+};
 use crate::p3::FallibleIteratorProducer;
 use crate::p3::bindings::clocks::system_clock;
 use crate::p3::bindings::filesystem::types::{
@@ -12,8 +13,6 @@ use bytes::BytesMut;
 use core::pin::Pin;
 use core::task::{Context, Poll, ready};
 use core::{iter, mem};
-use std::ffi::OsString;
-use std::io;
 use std::sync::Arc;
 use std::time::SystemTime;
 use tokio::sync::{mpsc, oneshot};
@@ -96,7 +95,7 @@ struct ReadStreamProducer {
     file: File,
     offset: u64,
     result: Option<oneshot::Sender<Result<(), ErrorCode>>>,
-    task: Option<AbortOnDropJoinHandle<std::io::Result<BytesMut>>>,
+    task: Option<AbortOnDropJoinHandle<Result<BytesMut, crate::filesystem::ErrorCode>>>,
     max_read_size: usize,
 }
 
@@ -147,7 +146,7 @@ impl<D> StreamProducer<D> for ReadStreamProducer {
             if buf.is_empty() {
                 return Poll::Ready(Ok(StreamResult::Completed));
             }
-            return match primitives::read_at_cursor_unspecified(file, buf, self.offset) {
+            return match file.read_at(buf, self.offset) {
                 Ok(0) => {
                     self.close(Ok(()));
                     Poll::Ready(Ok(StreamResult::Dropped))
@@ -175,7 +174,7 @@ impl<D> StreamProducer<D> for ReadStreamProducer {
             let file = Arc::clone(me.file.as_file());
             let offset = me.offset;
             me.task = Some(spawn_blocking(move || {
-                primitives::read_at_cursor_unspecified(&file, &mut buf, offset).map(|n| {
+                file.read_at(&mut buf, offset).map(|n| {
                     buf.truncate(n);
                     buf
                 })
@@ -221,38 +220,6 @@ impl<D> StreamProducer<D> for ReadStreamProducer {
     }
 }
 
-fn map_dir_entry(
-    entry: std::io::Result<(OsString, crate::filesystem::primitives::FileType)>,
-) -> Result<Option<DirectoryEntry>, ErrorCode> {
-    match entry {
-        Ok((filename, ty)) => {
-            let Ok(name) = filename.into_string() else {
-                return Err(ErrorCode::IllegalByteSequence);
-            };
-            Ok(Some(DirectoryEntry {
-                type_: ty.into(),
-                name,
-            }))
-        }
-        Err(err) => {
-            // On windows, filter out files like `C:\DumpStack.log.tmp` which we
-            // can't get full metadata for.
-            #[cfg(windows)]
-            {
-                use windows_sys::Win32::Foundation::{
-                    ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION,
-                };
-                if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
-                    || err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
-                {
-                    return Ok(None);
-                }
-            }
-            Err(err.into())
-        }
-    }
-}
-
 struct ReadDirStream {
     rx: mpsc::Receiver<DirectoryEntry>,
     task: AbortOnDropJoinHandle<Result<(), ErrorCode>>,
@@ -261,18 +228,16 @@ struct ReadDirStream {
 
 impl ReadDirStream {
     fn new(
-        dir: Arc<std::fs::File>,
+        dir: Arc<dyn DirBackend>,
         result: oneshot::Sender<Result<(), ErrorCode>>,
     ) -> ReadDirStream {
         let (tx, rx) = mpsc::channel(1);
         ReadDirStream {
             task: spawn_blocking(move || {
-                let entries = crate::filesystem::primitives::read_dir(&dir)?;
+                let entries = dir.read_dir()?;
                 for entry in entries {
-                    if let Some(entry) = map_dir_entry(entry)? {
-                        if let Err(_) = tx.blocking_send(entry) {
-                            break;
-                        }
+                    if let Err(_) = tx.blocking_send(entry?.into()) {
+                        break;
                     }
                 }
                 Ok(())
@@ -350,7 +315,7 @@ struct WriteStreamConsumer {
     location: WriteLocation,
     result: Option<oneshot::Sender<Result<(), ErrorCode>>>,
     buffer: BytesMut,
-    task: Option<AbortOnDropJoinHandle<std::io::Result<(BytesMut, usize)>>>,
+    task: Option<AbortOnDropJoinHandle<Result<(BytesMut, usize), crate::filesystem::ErrorCode>>>,
     max_write_size: usize,
 }
 
@@ -402,10 +367,14 @@ impl WriteStreamConsumer {
 }
 
 impl WriteLocation {
-    fn write(&self, file: &std::fs::File, bytes: &[u8]) -> io::Result<usize> {
+    fn write(
+        &self,
+        file: &dyn FileBackend,
+        bytes: &[u8],
+    ) -> Result<usize, crate::filesystem::ErrorCode> {
         match *self {
-            WriteLocation::End => primitives::append_cursor_unspecified(file, bytes),
-            WriteLocation::Offset(at) => primitives::write_at_cursor_unspecified(file, bytes, at),
+            WriteLocation::End => file.append(bytes),
+            WriteLocation::Offset(at) => file.write_at(bytes, at),
         }
     }
 }
@@ -444,7 +413,7 @@ impl<D> StreamConsumer<D> for WriteStreamConsumer {
             let buf = mem::take(&mut me.buffer);
             let file = Arc::clone(me.file.as_file());
             let location = me.location;
-            spawn_blocking(move || location.write(&file, &buf).map(|n| (buf, n)))
+            spawn_blocking(move || location.write(&*file, &buf).map(|n| (buf, n)))
         });
         let result = match Pin::new(&mut **task).poll(cx) {
             // If cancellation is requested, then flag that to Tokio. Note that
@@ -564,11 +533,11 @@ fn read_directory(
             let allow_blocking_current_thread = dir.allow_blocking_current_thread;
             let dir = Arc::clone(dir.as_dir());
             if allow_blocking_current_thread {
-                match crate::filesystem::primitives::read_dir(&dir) {
+                match dir.read_dir() {
                     Ok(readdir) => StreamReader::new(
                         &mut store,
                         FallibleIteratorProducer::new(
-                            readdir.filter_map(|e| map_dir_entry(e).transpose()),
+                            readdir.map(|e| e.map(DirectoryEntry::from).map_err(ErrorCode::from)),
                             result_tx,
                         ),
                     )?,

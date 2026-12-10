@@ -1,6 +1,6 @@
 use crate::cli::{StdinStream, StdoutStream, WasiCliCtx};
 use crate::clocks::{HostMonotonicClock, HostWallClock, WasiClocksCtx};
-use crate::filesystem::{Dir, WasiFilesystemCtx};
+use crate::filesystem::{Dir, DirBackend, OsDir, WasiFilesystemCtx};
 use crate::random::WasiRandomCtx;
 use crate::sockets::{SocketAddrCheck, SocketAddrUse, WasiSocketsCtx};
 use crate::{FsPerms, OpenMode};
@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::Arc;
 use tokio::io::{stderr, stdin, stdout};
 use wasmtime::Result;
 
@@ -320,12 +321,33 @@ impl WasiCtxBuilder {
         perms: FsPerms,
     ) -> Result<&mut Self> {
         let dir = crate::filesystem::primitives::open_ambient_dir(host_path.as_ref())?;
+        Ok(self.preopened_dir_backend(Arc::new(OsDir::new(dir)), guest_path, perms))
+    }
+
+    /// Configures a "preopened directory" served by `dir`, a [`DirBackend`].
+    ///
+    /// It is [`preopened_dir`](Self::preopened_dir) for a directory that a
+    /// backend of the embedder's serves, such as one held in memory or in a
+    /// database, rather than one on the host's filesystem. wasmtime-wasi
+    /// enforces `perms` on it, as it does on a host's directory.
+    ///
+    /// * `dir` - the backend that serves the directory.
+    /// * `guest_path` - the name of the preopened directory from WebAssembly's
+    ///   perspective.
+    /// * `perms` - permissions enforced by wasmtime-wasi on filesystem
+    ///    operations under a preopen.
+    pub fn preopened_dir_backend(
+        &mut self,
+        dir: Arc<dyn DirBackend>,
+        guest_path: impl AsRef<str>,
+        perms: FsPerms,
+    ) -> &mut Self {
         let open_mode = match perms {
             FsPerms::ReadOnly => OpenMode::READ,
             FsPerms::ReadWrite => OpenMode::READ | OpenMode::WRITE,
         };
         self.filesystem.preopens.push((
-            Dir::new(
+            Dir::from_backend(
                 dir,
                 perms,
                 open_mode,
@@ -333,7 +355,7 @@ impl WasiCtxBuilder {
             ),
             guest_path.as_ref().to_owned(),
         ));
-        Ok(self)
+        self
     }
 
     /// Set the generator for the `wasi:random/random` number generator to the

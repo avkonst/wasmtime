@@ -1,6 +1,5 @@
 use crate::TrappableError;
-use crate::filesystem::File;
-use crate::filesystem::primitives;
+use crate::filesystem::{ErrorCode, File, FileBackend};
 use crate::p2::bindings::filesystem::types;
 use crate::p2::{InputStream, OutputStream, Pollable, StreamError, StreamResult};
 use crate::runtime::AbortOnDropJoinHandle;
@@ -20,6 +19,8 @@ impl From<crate::filesystem::ErrorCode> for types::ErrorCode {
             crate::filesystem::ErrorCode::Already => Self::Already,
             crate::filesystem::ErrorCode::BadDescriptor => Self::BadDescriptor,
             crate::filesystem::ErrorCode::Busy => Self::Busy,
+            crate::filesystem::ErrorCode::Deadlock => Self::Deadlock,
+            crate::filesystem::ErrorCode::Quota => Self::Quota,
             crate::filesystem::ErrorCode::Exist => Self::Exist,
             crate::filesystem::ErrorCode::FileTooLarge => Self::FileTooLarge,
             crate::filesystem::ErrorCode::IllegalByteSequence => Self::IllegalByteSequence,
@@ -30,17 +31,35 @@ impl From<crate::filesystem::ErrorCode> for types::ErrorCode {
             crate::filesystem::ErrorCode::IsDirectory => Self::IsDirectory,
             crate::filesystem::ErrorCode::Loop => Self::Loop,
             crate::filesystem::ErrorCode::TooManyLinks => Self::TooManyLinks,
+            crate::filesystem::ErrorCode::MessageSize => Self::MessageSize,
             crate::filesystem::ErrorCode::NameTooLong => Self::NameTooLong,
+            crate::filesystem::ErrorCode::NoDevice => Self::NoDevice,
             crate::filesystem::ErrorCode::NoEntry => Self::NoEntry,
+            crate::filesystem::ErrorCode::NoLock => Self::NoLock,
             crate::filesystem::ErrorCode::InsufficientMemory => Self::InsufficientMemory,
             crate::filesystem::ErrorCode::InsufficientSpace => Self::InsufficientSpace,
             crate::filesystem::ErrorCode::NotDirectory => Self::NotDirectory,
             crate::filesystem::ErrorCode::NotEmpty => Self::NotEmpty,
+            crate::filesystem::ErrorCode::NotRecoverable => Self::NotRecoverable,
             crate::filesystem::ErrorCode::Unsupported => Self::Unsupported,
+            crate::filesystem::ErrorCode::NoTty => Self::NoTty,
+            crate::filesystem::ErrorCode::NoSuchDevice => Self::NoSuchDevice,
             crate::filesystem::ErrorCode::Overflow => Self::Overflow,
             crate::filesystem::ErrorCode::NotPermitted => Self::NotPermitted,
             crate::filesystem::ErrorCode::Pipe => Self::Pipe,
+            crate::filesystem::ErrorCode::ReadOnly => Self::ReadOnly,
             crate::filesystem::ErrorCode::InvalidSeek => Self::InvalidSeek,
+            crate::filesystem::ErrorCode::TextFileBusy => Self::TextFileBusy,
+            crate::filesystem::ErrorCode::CrossDevice => Self::CrossDevice,
+        }
+    }
+}
+
+impl From<crate::filesystem::DirectoryEntry> for types::DirectoryEntry {
+    fn from(entry: crate::filesystem::DirectoryEntry) -> Self {
+        Self {
+            type_: entry.type_.into(),
+            name: entry.name,
         }
     }
 }
@@ -73,7 +92,7 @@ enum ReadState {
     Idle,
     Waiting(AbortOnDropJoinHandle<ReadState>),
     DataAvailable(Bytes),
-    Error(io::Error),
+    Error(ErrorCode),
     Closed,
 }
 impl FileInputStream {
@@ -86,16 +105,16 @@ impl FileInputStream {
         }
     }
 
-    fn blocking_read(file: &std::fs::File, offset: u64, size: usize) -> ReadState {
+    fn blocking_read(file: &dyn FileBackend, offset: u64, size: usize) -> ReadState {
         let mut buf = BytesMut::zeroed(size);
         loop {
-            match primitives::read_at_cursor_unspecified(file, &mut buf, offset) {
+            match file.read_at(&mut buf, offset) {
                 Ok(0) => return ReadState::Closed,
                 Ok(n) => {
                     buf.truncate(n);
                     return ReadState::DataAvailable(buf.freeze());
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                Err(ErrorCode::Interrupted) => {
                     // Try again, continue looping
                 }
                 Err(e) => return ReadState::Error(e),
@@ -222,9 +241,9 @@ enum OutputState {
     Ready,
     /// Allows join future to be awaited in a cancellable manner. Gone variant indicates
     /// no task is currently outstanding.
-    Waiting(AbortOnDropJoinHandle<io::Result<usize>>),
+    Waiting(AbortOnDropJoinHandle<Result<usize, ErrorCode>>),
     /// The last I/O operation failed with this error.
-    Error(io::Error),
+    Error(ErrorCode),
     Closed,
 }
 
@@ -248,15 +267,15 @@ impl FileOutputStream {
     }
 
     fn blocking_write(
-        file: &std::fs::File,
+        file: &dyn FileBackend,
         mut buf: Bytes,
         mode: FileOutputMode,
-    ) -> io::Result<usize> {
+    ) -> Result<usize, ErrorCode> {
         match mode {
             FileOutputMode::Position(mut p) => {
                 let mut total = 0;
                 loop {
-                    let nwritten = primitives::write_at_cursor_unspecified(file, buf.as_ref(), p)?;
+                    let nwritten = file.write_at(buf.as_ref(), p)?;
                     // afterwards buf contains [nwritten, len):
                     let _ = buf.split_to(nwritten);
                     p += nwritten as u64;
@@ -270,7 +289,7 @@ impl FileOutputStream {
             FileOutputMode::Append => {
                 let mut total = 0;
                 loop {
-                    let nwritten = primitives::append_cursor_unspecified(file, buf.as_ref())?;
+                    let nwritten = file.append(buf.as_ref())?;
                     let _ = buf.split_to(nwritten);
                     total += nwritten;
                     if buf.is_empty() {

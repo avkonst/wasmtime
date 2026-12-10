@@ -182,10 +182,14 @@ pub fn wall_clock() -> Box<dyn HostWallClock + Send> {
     Box::new(WallClock::default())
 }
 
-pub(crate) struct Datetime {
+/// A time, as seconds and nanoseconds since the Unix epoch.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Datetime {
+    /// Seconds since the epoch, negative before it.
     pub seconds: i64,
-    // When seconds are negative, nanos still represent a forward advancement in
-    // time. E.g. -1s and 999_999_999 nanos is -1ns.
+    /// Nanoseconds after `seconds`. When seconds are negative, nanos still
+    /// represent a forward advancement in time. E.g. -1s and 999_999_999
+    /// nanos is -1ns.
     pub nanoseconds: u32,
 }
 
